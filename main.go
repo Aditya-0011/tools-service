@@ -18,6 +18,7 @@ import (
 
 const (
 	defaultPort     = "7298"
+	defaultMetrics  = "127.0.0.1:9298"
 	startupTimeout  = 10 * time.Second
 	shutdownTimeout = 10 * time.Second
 )
@@ -37,7 +38,7 @@ func run() error {
 		slog.Int64("GOMEMLIMIT_MiB", debug.SetMemoryLimit(-1)/1024/1024),
 	)
 
-	serverConfig, err := grpcx.ServerConfigFromEnv(defaultPort)
+	serverConfig, err := grpcx.ServerConfigFromEnv(defaultPort, defaultMetrics)
 	if err != nil {
 		return err
 	}
