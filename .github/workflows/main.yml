@@ -84,7 +84,7 @@ jobs:
                 --name "$NAME" \
                 --network host \
                 --env-file ~/$NAME-production.conf \
-                --restart unless-stopped \
+                --restart always \
                 --memory 384m \
                 --cpus 1 \
                 --read-only \
