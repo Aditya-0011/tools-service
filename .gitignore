@@ -1,0 +1,33 @@
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/tools
+
+# Test and coverage output
+*.test
+*.out
+coverage.*
+
+# Go workspace (local only; CI uses the pinned modules)
+go.work
+go.work.sum
+
+# Environment and local tooling
+.env
+.env.*
+!.env.sample
+.air.toml
+/tmp
+*.bat
+*.ps1
+
+# Editors and OS
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+
+/.agents

@@ -1,0 +1,12 @@
+* text=auto eol=lf
+
+*.go text diff=golang
+*.sql text diff=sql
+*.sh text eol=lf
+Dockerfile text eol=lf
+
+go.sum linguist-generated=true -diff
+
+*.png binary
+*.jpg binary
+*.ico binary
