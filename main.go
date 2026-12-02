@@ -11,6 +11,7 @@ import (
 
 	"tools/controller"
 	"tools/db"
+	"tools/internal/publish"
 
 	"buf.build/go/protovalidate"
 	"github.com/Aditya-0011/common/contracts/go/grpcx"
@@ -43,6 +44,18 @@ func run() error {
 		return err
 	}
 
+	publishConfig, err := publish.ConfigFromEnv()
+	if err != nil {
+		return err
+	}
+	if missing := publishConfig.Missing(); len(missing) > 0 {
+		slog.Warn("folio publishing disabled: these variables are missing or invalid (FOLIO_PUBLIC_URL must be an absolute http(s) URL)", slog.Any("variables", missing))
+	} else if !publishConfig.Revalidates() {
+		slog.Warn("folio revalidation disabled: FOLIO_REVALIDATE_URL or FOLIO_REVALIDATE_SECRET is not set")
+	}
+	pub := publish.New(publishConfig)
+	defer pub.Wait()
+
 	postgresURL := os.Getenv("POSTGRES_URL")
 	if postgresURL == "" {
 		return errors.New("POSTGRES_URL is not set")
@@ -67,7 +80,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	controller.Register(srv, pool)
+	controller.Register(srv, pool, pub)
 
 	return srv.Run(shutdownTimeout)
 }

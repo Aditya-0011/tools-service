@@ -23,6 +23,8 @@ begin
 
     delete from tools.note n where n.userId = p_userId;
     delete from tools.note_quota q where q.userId = p_userId;
+    delete from tools.note_vault v where v.userId = p_userId;
+    delete from tools.published_note pn where pn.userId = p_userId;
     delete from tools.pattern p where p.userId = p_userId;
 
     outcode := -1;
@@ -41,6 +43,10 @@ begin
     select n.userId from tools.note n
     union
     select q.userId from tools.note_quota q
+    union
+    select v.userId from tools.note_vault v
+    union
+    select pn.userId from tools.published_note pn
     union
     select p.userId from tools.pattern p
     order by 1;

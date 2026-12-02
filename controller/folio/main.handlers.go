@@ -2,6 +2,7 @@ package folio
 
 import (
 	"time"
+	"tools/internal/publish"
 
 	"github.com/Aditya-0011/common/contracts/go/tools"
 	"github.com/jackc/pgx/v5"
@@ -12,10 +13,11 @@ import (
 type folioServer struct {
 	tools.UnimplementedFolioServiceServer
 	pool *pgxpool.Pool
+	pub  *publish.Publisher
 }
 
-func NewServer(pool *pgxpool.Pool) tools.FolioServiceServer {
-	return &folioServer{pool: pool}
+func NewServer(pool *pgxpool.Pool, pub *publish.Publisher) tools.FolioServiceServer {
+	return &folioServer{pool: pool, pub: pub}
 }
 
 func scanSummary(row pgx.Row) (int16, *tools.NoteSummary, error) {
@@ -28,8 +30,9 @@ func scanSummary(row pgx.Row) (int16, *tools.NoteSummary, error) {
 		version   *int32
 		createdAt *time.Time
 		updatedAt *time.Time
+		encrypted *bool
 	)
-	if err := row.Scan(&outcode, &id, &folder, &title, &size, &version, &createdAt, &updatedAt); err != nil {
+	if err := row.Scan(&outcode, &id, &folder, &title, &size, &version, &createdAt, &updatedAt, &encrypted); err != nil {
 		return 0, nil, err
 	}
 	if outcode != -1 || id == nil {
@@ -43,6 +46,7 @@ func scanSummary(row pgx.Row) (int16, *tools.NoteSummary, error) {
 		Version:   *version,
 		CreatedAt: timestamppb.New(*createdAt),
 		UpdatedAt: timestamppb.New(*updatedAt),
+		Encrypted: encrypted != nil && *encrypted,
 	}, nil
 }
 

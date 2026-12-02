@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"tools/internal/faults"
+	"tools/internal/publish"
 
 	"github.com/Aditya-0011/common/contracts/go/tools"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -12,13 +13,18 @@ import (
 type userDataServer struct {
 	tools.UnimplementedUserDataServiceServer
 	pool *pgxpool.Pool
+	pub  *publish.Publisher
 }
 
-func NewServer(pool *pgxpool.Pool) tools.UserDataServiceServer {
-	return &userDataServer{pool: pool}
+func NewServer(pool *pgxpool.Pool, pub *publish.Publisher) tools.UserDataServiceServer {
+	return &userDataServer{pool: pool, pub: pub}
 }
 
 func (us *userDataServer) PurgeUser(ctx context.Context, req *tools.PurgeUserRequest) (*tools.SimpleResponse, error) {
+	if err := us.removePublished(ctx, req); err != nil {
+		return nil, err
+	}
+
 	query := `select outcode from tools.delete_user_data($1)`
 
 	var outcode int16
@@ -74,6 +80,69 @@ func (us *userDataServer) ListUserIds(ctx context.Context, req *tools.ListUserId
 	return &tools.UserIdsResponse{
 		UserIds: userIDs,
 	}, nil
+}
+
+func (us *userDataServer) removePublished(ctx context.Context, req *tools.PurgeUserRequest) error {
+	query := `select publicId::text, publishedAt is not null from tools.published_note where userId = $1 order by noteId`
+
+	rows, err := us.pool.Query(ctx, query, req.GetTargetUserId())
+	if err != nil {
+		slog.LogAttrs(ctx, slog.LevelError, "error querying database",
+			slog.Int("userId", int(req.GetUserId())),
+			slog.Int("targetUserId", int(req.GetTargetUserId())),
+			slog.String("error", err.Error()),
+		)
+		return faults.ErrInternalDelete
+	}
+
+	defer rows.Close()
+
+	var (
+		publicIDs []string
+		published bool
+	)
+
+	for rows.Next() {
+		var (
+			publicID string
+			live     bool
+		)
+		if err := rows.Scan(&publicID, &live); err != nil {
+			slog.LogAttrs(ctx, slog.LevelError, "error scanning rows",
+				slog.Int("targetUserId", int(req.GetTargetUserId())),
+				slog.String("error", err.Error()),
+			)
+			return faults.ErrInternalDelete
+		}
+		publicIDs = append(publicIDs, publicID)
+		published = published || live
+	}
+
+	if err := rows.Err(); err != nil {
+		slog.LogAttrs(ctx, slog.LevelError, "error iterating rows",
+			slog.Int("targetUserId", int(req.GetTargetUserId())),
+			slog.String("error", err.Error()),
+		)
+		return faults.ErrInternalDelete
+	}
+
+	if len(publicIDs) == 0 {
+		return nil
+	}
+	if !us.pub.Enabled() {
+		if published {
+			return faults.ErrPublishDisabled
+		}
+		return nil
+	}
+	if err := us.pub.Remove(ctx, publicIDs...); err != nil {
+		slog.LogAttrs(ctx, slog.LevelError, "error deleting published notes",
+			slog.Int("targetUserId", int(req.GetTargetUserId())),
+			slog.String("error", err.Error()),
+		)
+		return faults.ErrStorage
+	}
+	return nil
 }
 
 func purgeResult(outcode int16) (*tools.SimpleResponse, error) {

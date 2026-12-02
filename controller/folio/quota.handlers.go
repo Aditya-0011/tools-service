@@ -13,11 +13,11 @@ func (fs *folioServer) GetNoteQuota(ctx context.Context, req *tools.TargetQuotaR
 }
 
 func (fs *folioServer) SetNoteQuota(ctx context.Context, req *tools.SetNoteQuotaRequest) (*tools.NoteQuota, error) {
-	query := `select outcode from tools.set_note_quota($1, $2, $3)`
+	query := `select outcode from tools.set_note_quota($1, $2, $3, $4)`
 
 	var outcode int16
 
-	err := fs.pool.QueryRow(ctx, query, req.GetTargetUserId(), req.GetMaxNotes(), req.GetMaxBytes()).Scan(&outcode)
+	err := fs.pool.QueryRow(ctx, query, req.GetTargetUserId(), req.GetMaxNotes(), req.GetMaxBytes(), req.MaxPublished).Scan(&outcode)
 	if err != nil {
 		slog.LogAttrs(ctx, slog.LevelError, "error querying database",
 			slog.Int("userId", int(req.GetUserId())),
@@ -39,15 +39,17 @@ func (fs *folioServer) SetNoteQuota(ctx context.Context, req *tools.SetNoteQuota
 
 func (fs *folioServer) quota(ctx context.Context, userID int32) (*tools.NoteQuota, error) {
 	query := `
-	select l.maxNotes, l.maxBytes, count(n.id)::int, least(coalesce(sum(n.size), 0), 2147483647)::int
+	select
+		l.maxNotes, l.maxBytes, count(n.id)::int, least(coalesce(sum(n.size), 0), 2147483647)::int, l.maxPublished,
+		(select count(*)::int from tools.published_note pn where pn.userId = $1 and pn.publishedAt is not null)
 	from tools.note_limits($1) l
 	left join tools.note n on n.userId = $1
-	group by l.maxNotes, l.maxBytes
+	group by l.maxNotes, l.maxBytes, l.maxPublished
 	`
 
 	var quota tools.NoteQuota
 
-	err := fs.pool.QueryRow(ctx, query, userID).Scan(&quota.MaxNotes, &quota.MaxBytes, &quota.UsedNotes, &quota.UsedBytes)
+	err := fs.pool.QueryRow(ctx, query, userID).Scan(&quota.MaxNotes, &quota.MaxBytes, &quota.UsedNotes, &quota.UsedBytes, &quota.MaxPublished, &quota.UsedPublished)
 	if err != nil {
 		slog.LogAttrs(ctx, slog.LevelError, "error querying database",
 			slog.Int("targetUserId", int(userID)),

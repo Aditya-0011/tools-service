@@ -11,7 +11,7 @@ A multi-tenant backend for the platform's personal tools: Folio notes and Stenci
 The tools service stores each user's Folio markdown notes and saved Stencil patterns. Folio folders are virtual: every note carries a `folder` path prefix, so empty folders disappear and moving a folder rewrites the prefix on all of its notes in one transaction. Stencil only stores patterns; the data a user renders through them never leaves the browser.
 
 > [!NOTE]
-> The service is multi-tenant: every row belongs to its owning user, and every query and procedure is scoped by `userId`. The gateway decides which users may use each tool (`tools.folio`, `tools.stencil`).
+> The service is multi-tenant: every row belongs to its owning user, and every query and procedure is scoped by `userId`. The gateway decides which users may use each tool (`tools.folio`, `tools.stencil`) and who may publish notes (`tools.folio-publish`).
 
 ## Architecture
 
@@ -26,7 +26,7 @@ This section explains the technologies and physical layout of the service.
 
 - `controller/`: gRPC service implementations (`folio/`, `stencil/`, `userdata/`)
 - `db/`: Database connection setup and pooling, plus the SQL integration tests
-- `internal/`: gRPC status errors (interceptors and server setup come from `grpcx` in the contracts module)
+- `internal/`: gRPC status errors (`faults/`) and the R2 storage and revalidation client for published notes (`publish/`); interceptors and server setup come from `grpcx` in the contracts module
 - `sql/`: Schema definitions, stored procedures, and role grants
 - `main.go`: Application entrypoint and dependency wiring
 - `go.mod`: Dependency management
@@ -39,8 +39,10 @@ This section outlines the capabilities of the tools service.
 - **Folders and titles**: Folders have at most 10 segments of 1 to 64 characters and 255 characters in total, with no `.` or `..` segments. Titles are unique within a folder, ignoring case, and folder matching for moves and deletes ignores case too.
 - **Edit lock**: A 120 second lease on the note row, tied to a per-tab UUIDv7 editor id. Calling `LockNote` again renews it, saving extends it, and `take_over` takes it from another editor. Saving needs the live lease and the current version; renaming and deleting are blocked only while another editor holds a live lease.
 - **Quotas**: 500 notes and 50 MB per user by default (`tools.note_quota` overrides them, set by an admin). Creates and saves take a per-user advisory lock, so parallel requests cannot exceed the limits.
+- **Encrypted notes**: Opt-in per note and encrypted in the browser, so the service only ever stores ciphertext; titles and folders stay plaintext. `tools.note_vault` holds one row per user with the password and recovery-key wraps of the vault key (salts, PBKDF2 iterations and wrapped keys, never a password or key). `GetNoteVault` returns it (absent until set up), `SetupNoteVault` creates it once (`ALREADY_EXISTS` after that), `UpdateNoteVault` replaces the password wrap, and the recovery wrap when all three recovery fields are sent, only at the current `version` (`ABORTED` on a mismatch, `NOT_FOUND` without a vault). `ResetNoteVault` deletes the vault and every encrypted note of the user, and refuses with `FAILED_PRECONDITION` while any encrypted note has a live edit lock. Saving or creating with `encrypted` needs a vault (`FAILED_PRECONDITION`) and content starting with `fv1.` (`INVALID_ARGUMENT`).
 - **Stencil patterns**: `ListPatterns` (ordered by title, ignoring case), `SavePattern` (`id` 0 creates, otherwise updates) and `DeletePattern`. Titles are 1 to 100 characters and unique per user ignoring case; patterns are up to 20000 bytes; delimiters are 1 to 8 characters and stored verbatim, so a tab or a single space is valid. At most 200 patterns per user.
-- **User purge**: `UserDataService.PurgeUser` deletes all of a user's notes, quota and patterns, and `ListUserIds` feeds the Console orphan report. Both are called only by the gateway.
+- **Publishing**: Users with `tools.folio-publish` can publish a plain (not encrypted) note as a public, read-only page at `FOLIO_PUBLIC_URL/<id>`. `PublishNote` snapshots the note's saved content into the private R2 bucket as `notes/<id>.json` (`{"v":1,"title":…,"updated_at":<RFC3339 UTC>,"markdown":…}`, `application/json; charset=utf-8`), then asks the Folio site to revalidate (`POST FOLIO_REVALIDATE_URL` with `Authorization: Bearer FOLIO_REVALIDATE_SECRET` and `{"id"}`; a failure only logs a warning). Publishing again uploads a fresh copy. `<id>` is a random UUIDv4 that the note keeps for good: `UnpublishNote` deletes the object but keeps the id, so publishing again reuses the link. `tools.published_note` holds one row per note (`publishedAt` null means unpublished). Deleting a note or folder deletes its objects, encrypting a published note is refused (`FAILED_PRECONDITION`), and publishing an encrypted note is refused too. At most 50 published notes per user by default (`maxPublished` in `tools.note_quota`, `RESOURCE_EXHAUSTED` beyond it). Storage errors return `UNAVAILABLE`, and the note is only marked published after the upload succeeds. `ListPublished` and the admin's `AdminListPublished`/`AdminUnpublishNote` list and unpublish notes, and `AdminListAllPublished` lists every user's published notes (newest first, each with its `user_id`) so the admin can see them in one place; `outdated` means the note changed after it was published. Without the R2 variables or a valid `FOLIO_PUBLIC_URL` publishing is off: the publish RPCs return `UNAVAILABLE` and the lists report `publishing_enabled: false` (they still list any rows left from when it was on).
+- **User purge**: `UserDataService.PurgeUser` deletes the user's published objects from R2 first, then all of their notes, published-note rows, quota, encryption vault and patterns; if storage fails nothing is deleted, so a retry is safe. `ListUserIds` feeds the Console orphan report. Both are called only by the gateway.
 - **Graceful shutdown**: Safely drains active connections and closes database pools on OS signals.
 
 ## Database security
@@ -75,7 +77,7 @@ The scripts are re-runnable: tables and indexes use `if not exists`, and functio
 
 ### Configuration
 
-Export these variables directly in your shell environment:
+Export these variables directly in your shell environment (see `.env.sample`; production passes the same keys with `--env-file`):
 
 | Variable | Description | Required |
 | :--- | :--- | :---: |
@@ -85,6 +87,13 @@ Export these variables directly in your shell environment:
 | `INTERNAL_AUTH_TOKEN` | Shared secret (32+ chars) the gateway must send as `authorization: Bearer <token>`. Same value on every service and the gateway | **Yes** |
 | `INTERNAL_TLS_CERT` / `INTERNAL_TLS_KEY` | PEM certificate and key; enables TLS on the gRPC listener when both are set | No |
 | `RPC_TIMEOUT_MS` | Upper bound per RPC (default `5000`). A shorter deadline sent by the gateway wins | No |
+| `R2_ACCOUNT_ID` | Cloudflare account id of the R2 bucket for published notes. Publishing is off unless all four `R2_*` credentials and the bucket are set, along with `FOLIO_PUBLIC_URL` | No |
+| `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | R2 API token with Object Read & Write on the bucket only | No |
+| `R2_BUCKET` | Name of the private R2 bucket | No |
+| `R2_ENDPOINT` | S3 endpoint override (default `https://<R2_ACCOUNT_ID>.r2.cloudflarestorage.com`), for tests | No |
+| `FOLIO_PUBLIC_URL` | Absolute http(s) base of the public links, the Folio site's origin. Required when the `R2_*` variables are set: if it is missing or invalid, publishing stays off and a warning is logged at startup | With R2 |
+| `FOLIO_REVALIDATE_URL` | The Folio site's revalidate endpoint, for example `https://folio.adityapunmiya.com/api/revalidate`. Without it (or the secret) the service skips revalidation and logs a warning at startup | No |
+| `FOLIO_REVALIDATE_SECRET` | Shared secret (32+ chars) sent as `Authorization: Bearer <secret>`; same value as the Folio site's | No |
 | `METRICS_ADDR` | `host:port` of the plain-HTTP Prometheus `/metrics` listener (gRPC counts and latency by service, method and code, plus Go runtime and process metrics), scraped by the local Alloy. Default `127.0.0.1:9298`; keep it on loopback, it has no authentication | No |
 
 ### Running locally
@@ -111,8 +120,8 @@ go test ./...
 TOOLS_TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:5432/infra go test -tags integration ./...
 ```
 
-The integration tests drop and recreate the `tools` schema in the database they are given, so never point them at a real one.
+The integration tests drop and recreate the `tools` schema in the database they are given, so never point them at a real one. They include the publishing handlers, run against a fake storage and a local revalidate server, so they need no R2 bucket.
 
 ## Deployment
 
-The service is containerized and leverages a manually triggered GitHub Actions workflow (`.github/workflows/main.yml`, `workflow_dispatch`) for builds and deployment to a remote VM using Podman. The deploy step pins the VM's SSH host key through the `VM_SSH_FINGERPRINT` repository secret (the SHA256 fingerprint of the VM host key the deploy action receives; see `DEPLOYMENT.md` step 0), together with `VM_IP`, `VM_USER`, `VM_KEY` and `PAT_TOKEN`.
+The service is containerized and leverages a manually triggered GitHub Actions workflow (`.github/workflows/main.yml`, `workflow_dispatch`) for builds and deployment to a remote VM using Podman. The deploy step pins the VM's SSH host key through the `VM_SSH_FINGERPRINT` repository secret (the SHA256 fingerprint of the VM host key the deploy action receives; see `DEPLOYMENT.md` step 0), together with `VM_IP`, `VM_USER`, `VM_KEY` and `PAT_TOKEN`. The container runs with `--restart always`, so the rootless `podman-restart` user service (with linger enabled, see `DEPLOYMENT.md`) brings it back after a reboot.

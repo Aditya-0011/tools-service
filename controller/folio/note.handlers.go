@@ -14,7 +14,13 @@ import (
 )
 
 func (fs *folioServer) ListNotes(ctx context.Context, req *tools.SimpleRequest) (*tools.ListNotesResponse, error) {
-	query := `select id, folder, title, size, version, createdAt, updatedAt from tools.note where userId = $1 order by lower(folder), lower(title), id`
+	query := `
+	select n.id, n.folder, n.title, n.size, n.version, n.createdAt, n.updatedAt, n.encrypted, coalesce(pn.publicId::text, '')
+	from tools.note n
+	left join tools.published_note pn on pn.noteId = n.id and pn.publishedAt is not null
+	where n.userId = $1
+	order by lower(n.folder), lower(n.title), n.id
+	`
 
 	rows, err := fs.pool.Query(ctx, query, req.GetUserId())
 	if err != nil {
@@ -28,6 +34,7 @@ func (fs *folioServer) ListNotes(ctx context.Context, req *tools.SimpleRequest) 
 
 	resNotes := make([]*tools.NoteSummary, 0, 64)
 	var usedBytes int64
+	var usedPublished int32
 
 	for rows.Next() {
 		var (
@@ -38,8 +45,10 @@ func (fs *folioServer) ListNotes(ctx context.Context, req *tools.SimpleRequest) 
 			version   int32
 			createdAt time.Time
 			updatedAt time.Time
+			encrypted bool
+			publicID  string
 		)
-		if err := rows.Scan(&id, &folder, &title, &size, &version, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&id, &folder, &title, &size, &version, &createdAt, &updatedAt, &encrypted, &publicID); err != nil {
 			slog.LogAttrs(ctx, slog.LevelError, "error scanning rows",
 				slog.Int("userId", int(req.GetUserId())),
 				slog.String("error", err.Error()),
@@ -47,6 +56,9 @@ func (fs *folioServer) ListNotes(ctx context.Context, req *tools.SimpleRequest) 
 			return nil, faults.ErrInternal
 		}
 		usedBytes += int64(size)
+		if publicID != "" {
+			usedPublished++
+		}
 		resNotes = append(resNotes, &tools.NoteSummary{
 			Id:        id,
 			Folder:    folder,
@@ -55,6 +67,9 @@ func (fs *folioServer) ListNotes(ctx context.Context, req *tools.SimpleRequest) 
 			Version:   version,
 			CreatedAt: timestamppb.New(createdAt),
 			UpdatedAt: timestamppb.New(updatedAt),
+			Encrypted: encrypted,
+			PublicId:  publicID,
+			Published: publicID != "",
 		})
 	}
 
@@ -66,8 +81,8 @@ func (fs *folioServer) ListNotes(ctx context.Context, req *tools.SimpleRequest) 
 		return nil, faults.ErrInternal
 	}
 
-	var maxNotes, maxBytes int32
-	err = fs.pool.QueryRow(ctx, `select maxNotes, maxBytes from tools.note_limits($1)`, req.GetUserId()).Scan(&maxNotes, &maxBytes)
+	var maxNotes, maxBytes, maxPublished int32
+	err = fs.pool.QueryRow(ctx, `select maxNotes, maxBytes, maxPublished from tools.note_limits($1)`, req.GetUserId()).Scan(&maxNotes, &maxBytes, &maxPublished)
 	if err != nil {
 		slog.LogAttrs(ctx, slog.LevelError, "error querying database",
 			slog.Int("userId", int(req.GetUserId())),
@@ -79,10 +94,12 @@ func (fs *folioServer) ListNotes(ctx context.Context, req *tools.SimpleRequest) 
 	return &tools.ListNotesResponse{
 		Notes: resNotes,
 		Quota: &tools.NoteQuota{
-			MaxNotes:  maxNotes,
-			MaxBytes:  maxBytes,
-			UsedNotes: int32(len(resNotes)),
-			UsedBytes: int32(min(usedBytes, math.MaxInt32)),
+			MaxNotes:      maxNotes,
+			MaxBytes:      maxBytes,
+			UsedNotes:     int32(len(resNotes)),
+			UsedBytes:     int32(min(usedBytes, math.MaxInt32)),
+			MaxPublished:  maxPublished,
+			UsedPublished: usedPublished,
 		},
 	}, nil
 }
@@ -90,10 +107,12 @@ func (fs *folioServer) ListNotes(ctx context.Context, req *tools.SimpleRequest) 
 func (fs *folioServer) GetNote(ctx context.Context, req *tools.GetNoteRequest) (*tools.Note, error) {
 	query := `
 	select
-		id, folder, title, size, version, createdAt, updatedAt, content,
-		case when lockExpiresAt > now() then lockEditorId::text end, lockLabel, lockedAt, lockExpiresAt
-	from tools.note
-	where id = $1 and userId = $2
+		n.id, n.folder, n.title, n.size, n.version, n.createdAt, n.updatedAt, n.encrypted, n.content,
+		case when n.lockExpiresAt > now() then n.lockEditorId::text end, n.lockLabel, n.lockedAt, n.lockExpiresAt,
+		coalesce(pn.publicId::text, '')
+	from tools.note n
+	left join tools.published_note pn on pn.noteId = n.id and pn.publishedAt is not null
+	where n.id = $1 and n.userId = $2
 	`
 
 	var (
@@ -104,16 +123,18 @@ func (fs *folioServer) GetNote(ctx context.Context, req *tools.GetNoteRequest) (
 		version   int32
 		createdAt time.Time
 		updatedAt time.Time
+		encrypted bool
 		content   string
 		editorID  *string
 		label     *string
 		lockedAt  *time.Time
 		expiresAt *time.Time
+		publicID  string
 	)
 
 	err := fs.pool.QueryRow(ctx, query, req.GetId(), req.GetUserId()).Scan(
-		&id, &folder, &title, &size, &version, &createdAt, &updatedAt, &content,
-		&editorID, &label, &lockedAt, &expiresAt,
+		&id, &folder, &title, &size, &version, &createdAt, &updatedAt, &encrypted, &content,
+		&editorID, &label, &lockedAt, &expiresAt, &publicID,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, faults.ErrNoteNotFound
@@ -136,20 +157,25 @@ func (fs *folioServer) GetNote(ctx context.Context, req *tools.GetNoteRequest) (
 			Version:   version,
 			CreatedAt: timestamppb.New(createdAt),
 			UpdatedAt: timestamppb.New(updatedAt),
+			Encrypted: encrypted,
+			PublicId:  publicID,
+			Published: publicID != "",
 		},
-		Content: content,
-		Lock:    lockFrom(editorID, label, lockedAt, expiresAt),
+		Content:   content,
+		Lock:      lockFrom(editorID, label, lockedAt, expiresAt),
+		Encrypted: encrypted,
 	}, nil
 }
 
 func (fs *folioServer) CreateNote(ctx context.Context, req *tools.CreateNoteRequest) (*tools.NoteSummary, error) {
-	query := `select outcode, noteId, noteFolder, noteTitle, noteSize, noteVersion, noteCreatedAt, noteUpdatedAt from tools.create_note($1, $2, $3, $4)`
+	query := `select outcode, noteId, noteFolder, noteTitle, noteSize, noteVersion, noteCreatedAt, noteUpdatedAt, noteEncrypted from tools.create_note($1, $2, $3, $4, $5)`
 
 	outcode, summary, err := scanSummary(fs.pool.QueryRow(ctx, query,
 		req.GetUserId(),
 		req.GetFolder(),
 		req.GetTitle(),
 		req.GetContent(),
+		req.GetEncrypted(),
 	))
 	if err != nil {
 		slog.LogAttrs(ctx, slog.LevelError, "error querying database",
@@ -159,6 +185,10 @@ func (fs *folioServer) CreateNote(ctx context.Context, req *tools.CreateNoteRequ
 		return nil, faults.ErrInternalCreate
 	}
 
+	return createResult(outcode, summary)
+}
+
+func createResult(outcode int16, summary *tools.NoteSummary) (*tools.NoteSummary, error) {
 	switch outcode {
 	case -1:
 		return summary, nil
@@ -170,13 +200,17 @@ func (fs *folioServer) CreateNote(ctx context.Context, req *tools.CreateNoteRequ
 		return nil, faults.ErrNoteLimit
 	case 7:
 		return nil, faults.ErrStorageLimit
+	case 10:
+		return nil, faults.ErrNoVault
+	case 11:
+		return nil, faults.ErrInvalidEncrypted
 	default:
 		return nil, faults.ErrInternalCreate
 	}
 }
 
 func (fs *folioServer) SaveNote(ctx context.Context, req *tools.SaveNoteRequest) (*tools.NoteSummary, error) {
-	query := `select outcode, noteId, noteFolder, noteTitle, noteSize, noteVersion, noteCreatedAt, noteUpdatedAt from tools.save_note($1, $2, $3, $4, $5)`
+	query := `select outcode, noteId, noteFolder, noteTitle, noteSize, noteVersion, noteCreatedAt, noteUpdatedAt, noteEncrypted from tools.save_note($1, $2, $3, $4, $5, $6)`
 
 	outcode, summary, err := scanSummary(fs.pool.QueryRow(ctx, query,
 		req.GetId(),
@@ -184,6 +218,7 @@ func (fs *folioServer) SaveNote(ctx context.Context, req *tools.SaveNoteRequest)
 		req.GetEditorId(),
 		req.GetVersion(),
 		req.GetContent(),
+		req.GetEncrypted(),
 	))
 	if err != nil {
 		slog.LogAttrs(ctx, slog.LevelError, "error querying database",
@@ -194,6 +229,15 @@ func (fs *folioServer) SaveNote(ctx context.Context, req *tools.SaveNoteRequest)
 		return nil, faults.ErrInternalUpdate
 	}
 
+	res, err := saveResult(outcode, summary)
+	if err != nil {
+		return nil, err
+	}
+	fs.fillPublished(ctx, res)
+	return res, nil
+}
+
+func saveResult(outcode int16, summary *tools.NoteSummary) (*tools.NoteSummary, error) {
 	switch outcode {
 	case -1:
 		return summary, nil
@@ -207,13 +251,19 @@ func (fs *folioServer) SaveNote(ctx context.Context, req *tools.SaveNoteRequest)
 		return nil, faults.ErrVersionConflict
 	case 7:
 		return nil, faults.ErrStorageLimit
+	case 10:
+		return nil, faults.ErrNoVault
+	case 11:
+		return nil, faults.ErrInvalidEncrypted
+	case 12:
+		return nil, faults.ErrUnpublishFirst
 	default:
 		return nil, faults.ErrInternalUpdate
 	}
 }
 
 func (fs *folioServer) RenameNote(ctx context.Context, req *tools.RenameNoteRequest) (*tools.NoteSummary, error) {
-	query := `select outcode, noteId, noteFolder, noteTitle, noteSize, noteVersion, noteCreatedAt, noteUpdatedAt from tools.rename_note($1, $2, $3, $4, $5)`
+	query := `select outcode, noteId, noteFolder, noteTitle, noteSize, noteVersion, noteCreatedAt, noteUpdatedAt, noteEncrypted from tools.rename_note($1, $2, $3, $4, $5)`
 
 	outcode, summary, err := scanSummary(fs.pool.QueryRow(ctx, query,
 		req.GetId(),
@@ -233,6 +283,7 @@ func (fs *folioServer) RenameNote(ctx context.Context, req *tools.RenameNoteRequ
 
 	switch outcode {
 	case -1:
+		fs.fillPublished(ctx, summary)
 		return summary, nil
 	case 0:
 		return nil, faults.ErrNoteExists
@@ -248,11 +299,14 @@ func (fs *folioServer) RenameNote(ctx context.Context, req *tools.RenameNoteRequ
 }
 
 func (fs *folioServer) DeleteNote(ctx context.Context, req *tools.DeleteNoteRequest) (*tools.SimpleResponse, error) {
-	query := `select outcode from tools.delete_note($1, $2, $3)`
+	query := `select outcode, publicId::text from tools.delete_note($1, $2, $3)`
 
-	var outcode int16
+	var (
+		outcode  int16
+		publicID *string
+	)
 
-	err := fs.pool.QueryRow(ctx, query, req.GetId(), req.GetUserId(), req.EditorId).Scan(&outcode)
+	err := fs.pool.QueryRow(ctx, query, req.GetId(), req.GetUserId(), req.EditorId).Scan(&outcode, &publicID)
 	if err != nil {
 		slog.LogAttrs(ctx, slog.LevelError, "error querying database",
 			slog.Int("noteId", int(req.GetId())),
@@ -264,6 +318,9 @@ func (fs *folioServer) DeleteNote(ctx context.Context, req *tools.DeleteNoteRequ
 
 	switch outcode {
 	case -1:
+		if publicID != nil {
+			fs.removePublished(ctx, req.GetUserId(), *publicID)
+		}
 		return &tools.SimpleResponse{
 			Message: "Note deleted successfully",
 		}, nil

@@ -49,11 +49,14 @@ func (fs *folioServer) MoveFolder(ctx context.Context, req *tools.MoveFolderRequ
 }
 
 func (fs *folioServer) DeleteFolder(ctx context.Context, req *tools.DeleteFolderRequest) (*tools.SimpleResponse, error) {
-	query := `select outcode from tools.delete_folder($1, $2)`
+	query := `select outcode, publicIds::text[] from tools.delete_folder($1, $2)`
 
-	var outcode int16
+	var (
+		outcode   int16
+		publicIDs []string
+	)
 
-	err := fs.pool.QueryRow(ctx, query, req.GetUserId(), req.GetFolder()).Scan(&outcode)
+	err := fs.pool.QueryRow(ctx, query, req.GetUserId(), req.GetFolder()).Scan(&outcode, &publicIDs)
 	if err != nil {
 		slog.LogAttrs(ctx, slog.LevelError, "error querying database",
 			slog.Int("userId", int(req.GetUserId())),
@@ -64,6 +67,7 @@ func (fs *folioServer) DeleteFolder(ctx context.Context, req *tools.DeleteFolder
 
 	switch outcode {
 	case -1:
+		fs.removePublished(ctx, req.GetUserId(), publicIDs...)
 		return &tools.SimpleResponse{
 			Message: "Folder deleted successfully",
 		}, nil
