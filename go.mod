@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	buf.build/go/protovalidate v1.4.1
-	github.com/Aditya-0011/common/contracts/go v0.0.0-20261202045800-dbebebda4081
+	github.com/Aditya-0011/common/contracts/go v0.0.0-20261204061510-7c889e50779b
 	github.com/aws/aws-sdk-go-v2 v1.49.0
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.7
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.1
@@ -44,6 +44,6 @@ require (
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
-	google.golang.org/genproto/googleapis/api v0.0.0-20261201194521-28d205f37f71 // indirect
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20261201194521-28d205f37f71 // indirect
+	google.golang.org/genproto/googleapis/api v0.0.0-20261202194610-22e8acf14972 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20261202194610-22e8acf14972 // indirect
 )
