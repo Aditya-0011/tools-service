@@ -125,6 +125,6 @@ Never point them at a real database. Without the variable they are skipped. They
 
 ## Deployment
 
-The tests run in GitHub Actions on every push (`.github/workflows/test.yml`), against a fresh PostgreSQL 18. The deploy workflow runs them first and stops if they fail.
+The deploy workflow first runs the tests (`.github/workflows/test.yml`) against a fresh PostgreSQL 18 and stops if they fail. They don't run on pushes.
 
 The service is containerized and deployed by a manually triggered GitHub Actions workflow (`.github/workflows/main.yml`, `workflow_dispatch`), which builds the image and runs it with Podman on the applications box. The deploy step checks the box's SSH host key against the `VM_SSH_FINGERPRINT` repository secret (the SHA256 fingerprint `ssh-keygen -lf` prints for the box's ECDSA host key, or RSA, then Ed25519, if it has none) and also needs `VM_IP`, `VM_USER`, `VM_KEY` and `PAT_TOKEN`. The container runs with `--restart always`, so the rootless `podman-restart` user service brings it back after a reboot. That needs a one-time setup on the box: `sudo loginctl enable-linger <user>` and `systemctl --user enable --now podman-restart.service`.

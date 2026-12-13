@@ -1,7 +1,6 @@
 name: Test Tools Service
 
 on:
-  push:
   workflow_call:
 
 permissions:
