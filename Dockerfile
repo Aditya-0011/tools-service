@@ -1,5 +1,5 @@
-ARG GO_VERSION=1.27.4
-FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine3.24 AS builder
+ARG GO_VERSION=1.27.5
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine3.25 AS builder
 
 RUN apk add --no-cache git tzdata ca-certificates
 

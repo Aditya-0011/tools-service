@@ -2,7 +2,7 @@
 
 A multi-tenant backend for the platform's personal tools: Folio notes and Stencil patterns.
 
-[![Go Version](https://img.shields.io/badge/Go-%3E%3D1.27.4-00add8?style=flat-square&logo=go)](https://golang.org/)
+[![Go Version](https://img.shields.io/badge/Go-%3E%3D1.27.4-00add8?style=flat-square&logo=go)](https://go.dev/)
 [![gRPC](https://img.shields.io/badge/gRPC-API-244c5a?style=flat-square&logo=grpc)](https://grpc.io/)
 [![PostgreSQL](https://img.shields.io/badge/Database-PostgreSQL-4169E1?style=flat-square&logo=postgresql)](https://www.postgresql.org/)
 
@@ -15,7 +15,7 @@ The tools service stores each user's Folio markdown notes and saved Stencil patt
 
 ## Architecture
 
-This section explains the technologies and physical layout of the service.
+This section explains the technologies and physical layout of the tools service.
 
 - **Framework**: Standard library `net` with `google.golang.org/grpc` for the RPC server
 - **Database driver**: Direct PostgreSQL interactions via `jackc/pgx/v5`
@@ -49,8 +49,8 @@ This section outlines the capabilities of the tools service.
 
 - Operates strictly under the `tools` schema of the shared `infra` database
 - Connects using the `tools_service` database role, which does **not** have direct `INSERT`, `UPDATE`, or `DELETE` permissions on tables
-- All writes are handled via `security definer` database functions that return an `outcode`
-- No foreign keys; the procedures clean up linked rows
+- All writes go through `security definer` database functions that return an `outcode`
+- No foreign keys; the functions check and clean up linked rows
 
 ## Getting started
 
@@ -64,7 +64,7 @@ This section explains how to run the tools service locally.
 
 ### Database setup
 
-The scripts in `sql/` assume a database named `infra`. Create the database, then run the scripts as the database owner in this order:
+The scripts in `sql/` assume a PostgreSQL 18 database named `infra`. Create the database, then run the scripts as the database owner in this order:
 
 ```bash
 createdb infra
@@ -73,7 +73,9 @@ for f in master note pattern; do
 done
 ```
 
-The scripts are re-runnable: tables and indexes use `if not exists`, and functions and grants are re-created. `master.sql` creates the `tools_service` role with a placeholder password, so set a real one with `alter role tools_service password '…';`. See [DEPLOYMENT.md](../../DEPLOYMENT.md) for the production steps.
+They set up a new server. Re-running them is safe (tables and indexes use `if not exists`, and functions and grants are re-created), but it doesn't change existing tables: an existing database is changed only through one-off scripts.
+
+The `tools_service` role is created with a placeholder password, so set a real one with `alter role tools_service password '…';`.
 
 ### Configuration
 
@@ -113,15 +115,16 @@ air
 
 ## Testing
 
-`go test ./...` runs the unit tests. The stored procedures have integration tests behind the `integration` build tag:
+`go test ./...` runs the unit tests. The stored procedures have integration tests in `db/` behind the `integration` build tag. They need a disposable PostgreSQL 18 database named `infra` and a superuser connection string, and they drop and re-create the `tools` schema:
 
 ```bash
-go test ./...
-TOOLS_TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:5432/infra go test -tags integration ./...
+TOOLS_TEST_POSTGRES_URL="postgres://postgres:<password>@127.0.0.1:5432/infra?sslmode=disable" go test -tags integration ./...
 ```
 
-The integration tests drop and recreate the `tools` schema in the database they are given, so never point them at a real one. They include the publishing handlers, run against a fake storage and a local revalidate server, so they need no R2 bucket.
+Never point them at a real database. Without the variable they are skipped. They include the publishing handlers, run against a fake storage and a local revalidate server, so they need no R2 bucket.
 
 ## Deployment
 
-The service is containerized and leverages a manually triggered GitHub Actions workflow (`.github/workflows/main.yml`, `workflow_dispatch`) for builds and deployment to a remote VM using Podman. The deploy step pins the VM's SSH host key through the `VM_SSH_FINGERPRINT` repository secret (the SHA256 fingerprint of the VM host key the deploy action receives; see `DEPLOYMENT.md` step 0), together with `VM_IP`, `VM_USER`, `VM_KEY` and `PAT_TOKEN`. The container runs with `--restart always`, so the rootless `podman-restart` user service (with linger enabled, see `DEPLOYMENT.md`) brings it back after a reboot.
+The tests run in GitHub Actions on every push (`.github/workflows/test.yml`), against a fresh PostgreSQL 18. The deploy workflow runs them first and stops if they fail.
+
+The service is containerized and deployed by a manually triggered GitHub Actions workflow (`.github/workflows/main.yml`, `workflow_dispatch`), which builds the image and runs it with Podman on the applications box. The deploy step checks the box's SSH host key against the `VM_SSH_FINGERPRINT` repository secret (the SHA256 fingerprint `ssh-keygen -lf` prints for the box's ECDSA host key, or RSA, then Ed25519, if it has none) and also needs `VM_IP`, `VM_USER`, `VM_KEY` and `PAT_TOKEN`. The container runs with `--restart always`, so the rootless `podman-restart` user service brings it back after a reboot. That needs a one-time setup on the box: `sudo loginctl enable-linger <user>` and `systemctl --user enable --now podman-restart.service`.
