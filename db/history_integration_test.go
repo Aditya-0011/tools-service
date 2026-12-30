@@ -416,18 +416,21 @@ func TestServiceRoleHistoryAndSearch(t *testing.T) {
 	}
 	defer func() { _, _ = conn.Exec(context.Background(), `reset role`) }()
 
-	for query, want := range map[string]int{
-		`select count(*) from tools.search_notes(1, 'walrus')`:                                             1,
-		`select count(*) from tools.note_version where noteId = $1`:                                        1,
-		`select outcode from tools.restore_note($1, 1, (select max(id) from tools.note_version), 2, null)`: -1,
+	for _, c := range []struct {
+		query string
+		want  int
+	}{
+		{`select count(*) from tools.search_notes(1, 'walrus')`, 1},
+		{`select count(*) from tools.note_version where noteId = $1`, 1},
+		{`select outcode from tools.restore_note($1, 1, (select max(id) from tools.note_version), 2, null)`, -1},
 	} {
 		args := []any{h.id}
-		if !strings.Contains(query, "$1") {
+		if !strings.Contains(c.query, "$1") {
 			args = nil
 		}
 		var got int
-		if err := conn.QueryRow(t.Context(), query, args...).Scan(&got); err != nil || got != want {
-			t.Errorf("%s: %d %v, want %d", query, got, err, want)
+		if err := conn.QueryRow(t.Context(), c.query, args...).Scan(&got); err != nil || got != c.want {
+			t.Errorf("%s: %d %v, want %d", c.query, got, err, c.want)
 		}
 	}
 	for _, query := range []string{
