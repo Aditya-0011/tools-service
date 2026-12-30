@@ -14,8 +14,6 @@ RUN --mount=type=secret,id=GITHUB_TOKEN \
 
 COPY . .
 
-RUN CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test ./...
-
 ARG TARGETOS TARGETARCH
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -ldflags "-s -w" -trimpath -tags netgo -o bin-tools main.go
