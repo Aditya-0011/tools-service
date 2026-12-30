@@ -4,10 +4,10 @@ go 1.27.4
 
 require (
 	buf.build/go/protovalidate v1.4.1
-	github.com/Aditya-0011/common/contracts/go v0.0.0-20261228062411-ca2e4d5469a7
-	github.com/aws/aws-sdk-go-v2 v1.51.2
-	github.com/aws/aws-sdk-go-v2/credentials v1.22.3
-	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.3
+	github.com/Aditya-0011/common/contracts/go v0.0.0-20261230071423-32e1d1904f94
+	github.com/aws/aws-sdk-go-v2 v1.51.4
+	github.com/aws/aws-sdk-go-v2/credentials v1.22.5
+	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.5
 	github.com/jackc/pgx/v5 v5.14.1
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
@@ -18,15 +18,15 @@ require (
 	cel.dev/cel-go v0.33.5 // indirect
 	cel.dev/expr v0.27.0 // indirect
 	github.com/antlr4-go/antlr/v4 v4.13.1 // indirect
-	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.2 // indirect
-	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.20 // indirect
-	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.20 // indirect
-	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.20 // indirect
-	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.32 // indirect
-	github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.11.21 // indirect
-	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.20 // indirect
-	github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.21.2 // indirect
-	github.com/aws/smithy-go v1.33.0 // indirect
+	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.4 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.22 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.22 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.22 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.34 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.11.23 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.22 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.21.4 // indirect
+	github.com/aws/smithy-go v1.33.1 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect

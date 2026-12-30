@@ -27,6 +27,8 @@
         11: Invalid encrypted content
 
         12: Note is published
+
+        13: Version not found
 */
 
 create table if not exists tools.note (
@@ -79,6 +81,20 @@ create table if not exists tools.note_vault (
     updatedAt timestamptz not null default now()
 );
 
+create table if not exists tools.note_version (
+    id int generated always as identity primary key,
+    noteId int not null,
+    userId int not null,
+    content text compression lz4 not null,
+    size int not null,
+    version int not null,
+    nextVersion int not null,
+    source varchar(100),
+    createdAt timestamptz not null default now()
+);
+create index if not exists idx_note_version_noteId on tools.note_version(noteId, id desc);
+create index if not exists idx_note_version_userId on tools.note_version(userId, id desc);
+
 create or replace function tools.valid_folder(in p_folder varchar)
 returns boolean
 as $$
@@ -119,6 +135,65 @@ as $$
     from (select 1) as d
     left join tools.note_quota q on q.userId = p_userId;
 $$ language sql stable security definer set search_path = '';
+
+create or replace function tools.note_search_vector(in p_title varchar, in p_content text)
+returns tsvector
+as $$
+begin
+    return to_tsvector('pg_catalog.english'::regconfig, p_title || ' ' || left(p_content, 250000));
+exception
+    when program_limit_exceeded then
+        return to_tsvector('pg_catalog.english'::regconfig, p_title || ' ' || left(p_content, 60000));
+end;
+$$ language plpgsql immutable cost 10000 set search_path = '';
+
+create index if not exists idx_note_search on tools.note
+using gin (tools.note_search_vector(title, content)) where not encrypted;
+
+create or replace function tools.add_note_version(
+    in p_noteId int,
+    in p_userId int,
+    in p_content text,
+    in p_size int,
+    in p_version int,
+    in p_source varchar
+)
+returns void
+as $$
+begin
+    if p_source is not null then
+        update tools.note_version nv
+        set nextVersion = p_version + 1
+        where nv.id = (select max(l.id) from tools.note_version l where l.noteId = p_noteId)
+            and nv.source = p_source
+            and nv.nextVersion = p_version
+            and nv.createdAt > now() - interval '10 minutes';
+
+        if found then
+            return;
+        end if;
+    end if;
+
+    insert into tools.note_version (noteId, userId, content, size, version, nextVersion, source)
+    values (p_noteId, p_userId, p_content, p_size, p_version, p_version + 1, p_source);
+
+    delete from tools.note_version nv
+    where nv.id in (
+        select l.id from tools.note_version l
+        where l.noteId = p_noteId
+        order by l.id desc
+        offset 20
+    );
+
+    delete from tools.note_version nv
+    using (
+        select l.id, sum(l.size) over (order by l.id desc) as total
+        from tools.note_version l
+        where l.userId = p_userId
+    ) as t
+    where nv.id = t.id and t.total > 52428800;
+end;
+$$ language plpgsql security definer set search_path = '';
 
 create or replace function tools.create_note(
     in p_userId int,
@@ -194,6 +269,8 @@ create or replace function tools.save_note(
     in p_version int,
     in p_content text,
     in p_encrypted boolean default false,
+    in p_history boolean default false,
+    in p_source varchar default null,
     out noteId int,
     out noteFolder varchar,
     out noteTitle varchar,
@@ -211,6 +288,8 @@ declare
     v_expires timestamptz;
     v_version int;
     v_oldSize int;
+    v_oldContent text;
+    v_oldEncrypted boolean;
     v_maxBytes int;
     v_bytes bigint;
 begin
@@ -230,8 +309,8 @@ begin
         return;
     end if;
 
-    select n.lockEditorId, n.lockExpiresAt, n.version, n.size
-    into v_editor, v_expires, v_version, v_oldSize
+    select n.lockEditorId, n.lockExpiresAt, n.version, n.size, n.encrypted, case when p_history then n.content end
+    into v_editor, v_expires, v_version, v_oldSize, v_oldEncrypted, v_oldContent
     from tools.note n where n.id = p_id and n.userId = p_userId for update;
 
     if not found then
@@ -262,6 +341,14 @@ begin
         end if;
     end if;
 
+    delete from tools.note_version nv
+    where nv.userId = p_userId
+        and (nv.createdAt <= now() - interval '30 days' or (p_encrypted and nv.noteId = p_id));
+
+    if p_history and not p_encrypted and not v_oldEncrypted and v_oldContent <> p_content then
+        perform tools.add_note_version(p_id, p_userId, v_oldContent, v_oldSize, v_version, coalesce(p_source, ''));
+    end if;
+
     update tools.note n
     set content = p_content,
         size = v_size,
@@ -280,6 +367,195 @@ exception
         outcode := 2;
 end;
 $$ language plpgsql security definer set search_path = '';
+
+create or replace function tools.restore_note(
+    in p_id int,
+    in p_userId int,
+    in p_versionId int,
+    in p_version int,
+    in p_editor uuid,
+    out noteId int,
+    out noteFolder varchar,
+    out noteTitle varchar,
+    out noteSize int,
+    out noteVersion int,
+    out noteCreatedAt timestamptz,
+    out noteUpdatedAt timestamptz,
+    out noteEncrypted boolean,
+    out outcode smallint
+)
+as $$
+declare
+    v_editor uuid;
+    v_expires timestamptz;
+    v_version int;
+    v_oldSize int;
+    v_oldContent text;
+    v_size int;
+    v_content text;
+    v_maxBytes int;
+    v_bytes bigint;
+begin
+    perform pg_advisory_xact_lock(hashtext('tools.note'), p_userId);
+
+    select n.lockEditorId, n.lockExpiresAt, n.version, n.size, n.content
+    into v_editor, v_expires, v_version, v_oldSize, v_oldContent
+    from tools.note n where n.id = p_id and n.userId = p_userId and not n.encrypted for update;
+
+    if not found then
+        outcode := 1;
+        return;
+    end if;
+    if v_editor is not null and v_expires > now() and v_editor is distinct from p_editor then
+        outcode := 3;
+        return;
+    end if;
+    if v_version is distinct from p_version then
+        outcode := 5;
+        return;
+    end if;
+
+    select nv.content, nv.size into v_content, v_size
+    from tools.note_version nv
+    where nv.id = p_versionId and nv.noteId = p_id and nv.userId = p_userId
+        and nv.createdAt > now() - interval '30 days';
+
+    if not found then
+        outcode := 13;
+        return;
+    end if;
+
+    if v_size > v_oldSize then
+        select l.maxBytes into v_maxBytes from tools.note_limits(p_userId) l;
+        select coalesce(sum(n.size), 0) into v_bytes from tools.note n where n.userId = p_userId;
+        if v_bytes - v_oldSize + v_size > v_maxBytes then
+            outcode := 7;
+            return;
+        end if;
+    end if;
+
+    if v_content <> v_oldContent then
+        perform tools.add_note_version(p_id, p_userId, v_oldContent, v_oldSize, v_version, null);
+    end if;
+
+    update tools.note n
+    set content = v_content,
+        size = v_size,
+        version = n.version + 1,
+        updatedAt = now()
+    where n.id = p_id
+    returning n.id, n.folder, n.title, n.size, n.version, n.createdAt, n.updatedAt, n.encrypted
+    into noteId, noteFolder, noteTitle, noteSize, noteVersion, noteCreatedAt, noteUpdatedAt, noteEncrypted;
+
+    outcode := -1;
+exception
+    when others then
+        raise warning 'DB Error: %', sqlerrm;
+        outcode := 2;
+end;
+$$ language plpgsql security definer set search_path = '';
+
+create or replace function tools.search_notes(
+    in p_userId int,
+    in p_query varchar,
+    in p_typing boolean default false,
+    in p_folders varchar[] default '{}'
+)
+returns table (
+    noteId int,
+    folder varchar,
+    title varchar,
+    size int,
+    version int,
+    createdAt timestamptz,
+    updatedAt timestamptz,
+    publicId uuid,
+    snippet text
+)
+as $$
+declare
+    v_needle text := lower(btrim(p_query));
+    v_words text[] := array(select w from regexp_split_to_table(btrim(p_query), '\s+') as w where w <> '');
+    v_last text;
+    v_first text;
+    v_patterns text[];
+    v_query tsquery;
+    v_ids int[];
+    v_more int[];
+begin
+    if cardinality(v_words) = 0 then
+        return;
+    end if;
+
+    if p_typing then
+        v_last := v_words[cardinality(v_words)];
+        v_query := plainto_tsquery('pg_catalog.english', array_to_string(v_words[:cardinality(v_words) - 1], ' '))
+            && to_tsquery('pg_catalog.english', '''' || replace(replace(v_last, '\', '\\'), '''', '''''') || ''':*');
+    else
+        v_query := websearch_to_tsquery('pg_catalog.english', p_query);
+        v_words := array(
+            select btrim(w, '"') from unnest(v_words) as w
+            where btrim(w, '"') <> '' and not starts_with(w, '-') and lower(w) <> 'or'
+        );
+        if querytree(v_query) = 'T' then
+            return;
+        end if;
+    end if;
+    v_first := v_words[1];
+    v_patterns := array(
+        select '%' || replace(replace(replace(w, '\', '\\'), '%', '\%'), '_', '\_') || '%' from unnest(v_words) as w
+    );
+
+    v_ids := array(
+        select n.id from tools.note n
+        where n.userId = p_userId
+            and not n.encrypted
+            and tools.note_search_vector(n.title, n.content) @@ v_query
+            and (cardinality(p_folders) = 0 or exists (
+                select 1 from unnest(p_folders) as f where n.folder = f or starts_with(n.folder, f || '/')
+            ))
+            and not (p_typing and strpos(lower(n.title), v_needle) > 0)
+        order by n.title ilike all (v_patterns) desc, n.updatedAt desc, n.id desc
+        limit 10
+    );
+
+    if cardinality(v_ids) < 10 and cardinality(v_patterns) > 0 then
+        v_more := array(
+            select n.id from tools.note n
+            where n.userId = p_userId
+                and not n.encrypted
+                and (n.size > 250000 or cardinality(v_ids) = 0)
+                and n.id <> all (v_ids)
+                and (cardinality(p_folders) = 0 or exists (
+                    select 1 from unnest(p_folders) as f where n.folder = f or starts_with(n.folder, f || '/')
+                ))
+                and not (p_typing and strpos(lower(n.title), v_needle) > 0)
+                and n.content ilike all (v_patterns)
+            order by n.updatedAt desc, n.id desc
+            limit 10 - cardinality(v_ids)
+        );
+        v_ids := v_ids || v_more;
+    end if;
+
+    return query
+    select n.id, n.folder, n.title, n.size, n.version, n.createdAt, n.updatedAt, pn.publicId,
+        btrim(regexp_replace(case
+            when strpos(h.marked, chr(2)) > 0 or p.at = 0 then h.marked
+            else substr(n.content, greatest(p.at - 60, 1), least(p.at - 1, 60)) || chr(2)
+                || substr(n.content, p.at, char_length(v_first)) || chr(3)
+                || substr(n.content, p.at + char_length(v_first), 120)
+        end, '\s+', ' ', 'g'))
+    from unnest(v_ids) with ordinality as o(id, place)
+    join tools.note n on n.id = o.id
+    left join tools.published_note pn on pn.noteId = n.id and pn.publishedAt is not null
+    cross join lateral (
+        select ts_headline('pg_catalog.english', left(n.content, 250000), v_query,
+            format('StartSel=%s, StopSel=%s, MaxWords=30, MinWords=15', chr(2), chr(3))) as marked
+    ) as h
+    cross join lateral (select coalesce(strpos(lower(n.content), lower(v_first)), 0) as at) as p
+    order by o.place;
+end;
+$$ language plpgsql stable security definer set search_path = '';
 
 create or replace function tools.rename_note(
     in p_id int,
@@ -366,6 +642,7 @@ begin
     end if;
 
     delete from tools.note n where n.id = p_id;
+    delete from tools.note_version nv where nv.noteId = p_id;
     delete from tools.published_note pn where pn.noteId = p_id
     returning case when pn.publishedAt is not null then pn.publicId end into publicId;
     outcode := -1;
@@ -509,6 +786,9 @@ begin
     into publicIds
     from removed r;
 
+    delete from tools.note_version nv
+    using tools.note n
+    where n.id = nv.noteId and n.userId = p_userId and tools.in_folder(n.folder, p_folder);
     delete from tools.note n where n.userId = p_userId and tools.in_folder(n.folder, p_folder);
     outcode := -1;
 exception
@@ -993,6 +1273,7 @@ revoke insert, update, delete on table
     tools.note,
     tools.note_quota,
     tools.note_vault,
+    tools.note_version,
     tools.published_note
 from tools_service;
 
@@ -1000,6 +1281,7 @@ grant select on table
     tools.note,
     tools.note_quota,
     tools.note_vault,
+    tools.note_version,
     tools.published_note
 to tools_service;
 
@@ -1009,8 +1291,12 @@ revoke execute on function
     tools.in_folder(varchar, varchar),
     tools.move_path(varchar, int, varchar),
     tools.note_limits(int),
+    tools.note_search_vector(varchar, text),
+    tools.add_note_version(int, int, text, int, int, varchar),
     tools.create_note(int, varchar, varchar, text, boolean),
-    tools.save_note(int, int, uuid, int, text, boolean),
+    tools.save_note(int, int, uuid, int, text, boolean, boolean, varchar),
+    tools.restore_note(int, int, int, int, uuid),
+    tools.search_notes(int, varchar, boolean, varchar[]),
     tools.rename_note(int, int, varchar, varchar, uuid),
     tools.delete_note(int, int, uuid),
     tools.move_folder(int, varchar, varchar),
@@ -1034,7 +1320,9 @@ from public;
 grant execute on function
     tools.note_limits(int),
     tools.create_note(int, varchar, varchar, text, boolean),
-    tools.save_note(int, int, uuid, int, text, boolean),
+    tools.save_note(int, int, uuid, int, text, boolean, boolean, varchar),
+    tools.restore_note(int, int, int, int, uuid),
+    tools.search_notes(int, varchar, boolean, varchar[]),
     tools.rename_note(int, int, varchar, varchar, uuid),
     tools.delete_note(int, int, uuid),
     tools.move_folder(int, varchar, varchar),

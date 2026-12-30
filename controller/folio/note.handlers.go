@@ -210,7 +210,7 @@ func createResult(outcode int16, summary *tools.NoteSummary) (*tools.NoteSummary
 }
 
 func (fs *folioServer) SaveNote(ctx context.Context, req *tools.SaveNoteRequest) (*tools.NoteSummary, error) {
-	query := `select outcode, noteId, noteFolder, noteTitle, noteSize, noteVersion, noteCreatedAt, noteUpdatedAt, noteEncrypted from tools.save_note($1, $2, $3, $4, $5, $6)`
+	query := `select outcode, noteId, noteFolder, noteTitle, noteSize, noteVersion, noteCreatedAt, noteUpdatedAt, noteEncrypted from tools.save_note($1, $2, $3, $4, $5, $6, $7, $8)`
 
 	outcode, summary, err := scanSummary(fs.pool.QueryRow(ctx, query,
 		req.GetId(),
@@ -219,6 +219,8 @@ func (fs *folioServer) SaveNote(ctx context.Context, req *tools.SaveNoteRequest)
 		req.GetVersion(),
 		req.GetContent(),
 		req.GetEncrypted(),
+		req.GetHistory(),
+		req.GetSource(),
 	))
 	if err != nil {
 		slog.LogAttrs(ctx, slog.LevelError, "error querying database",

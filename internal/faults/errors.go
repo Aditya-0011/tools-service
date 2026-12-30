@@ -11,6 +11,7 @@ var (
 	ErrInternalUpdate   = status.Error(codes.Internal, "Error updating resource")
 	ErrInternalDelete   = status.Error(codes.Internal, "Error deleting resource")
 	ErrNoteNotFound     = status.Error(codes.NotFound, "Note not found")
+	ErrVersionNotFound  = status.Error(codes.NotFound, "This version is no longer available")
 	ErrFolderNotFound   = status.Error(codes.NotFound, "Folder not found")
 	ErrNoteExists       = status.Error(codes.AlreadyExists, "A note with this title already exists in this folder")
 	ErrFolderClash      = status.Error(codes.AlreadyExists, "A note with the same title already exists in the destination folder")
