@@ -2,10 +2,12 @@ name: Publish and Deploy Tools Service Container
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: Full commit of an older version to go back to, empty for a new build
+        required: false
 
-permissions:
-  contents: read
-  packages: write
+permissions: {}
 
 concurrency:
   group: deploy-tools-service
@@ -13,14 +15,20 @@ concurrency:
 
 jobs:
   test:
+    if: inputs.version == ''
     permissions:
       contents: read
     uses: ./.github/workflows/test.yml
 
   build-and-deploy:
     needs: test
+    if: ${{ !cancelled() && (needs.test.result == 'success' || inputs.version != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     env:
       IMAGE: ghcr.io/aditya-0011/tools-service
 
@@ -38,12 +46,25 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up QEMU
+        if: inputs.version == ''
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
 
+      - name: Find the older image
+        id: older
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          DIGEST="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
       - name: Build and Push Docker Image
+        id: build
+        if: inputs.version == ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: .
@@ -53,63 +74,56 @@ jobs:
           tags: |
             ${{ env.IMAGE }}:latest
             ${{ env.IMAGE }}:${{ github.sha }}
-          secrets: |
-            GITHUB_TOKEN=${{ secrets.PAT_TOKEN }}
+          build-args: |
+            VERSION=${{ github.sha }}
 
-      - name: Deploy with Podman
-        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2
+      - name: Deploy with SIDS
         env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GHCR_USER: ${{ github.actor }}
-          DEPLOY_IMAGE: ${{ env.IMAGE }}:${{ github.sha }}
-        with:
-          host: ${{ secrets.VM_IP }}
-          username: ${{ secrets.VM_USER }}
-          key: ${{ secrets.VM_KEY }}
-          fingerprint: ${{ secrets.VM_SSH_FINGERPRINT }}
-          port: 22
-          version: "1.8.5"
-          envs: GHCR_TOKEN,GHCR_USER,DEPLOY_IMAGE
-          script: |
-            set -euo pipefail
-            NAME=tools-service
-            AUTHDIR="$(mktemp -d)"
-            AUTHFILE="$AUTHDIR/auth.json"
-            trap 'rm -rf "$AUTHDIR"' EXIT
+          SIDS_URL: https://deploy.api.adityapunmiya.com
+          SERVICE: tools-service
+          DIGEST: ${{ steps.older.outputs.digest || steps.build.outputs.digest }}
+          VERSION: ${{ inputs.version || github.sha }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
 
-            echo "$GHCR_TOKEN" | podman login ghcr.io -u "$GHCR_USER" --password-stdin --authfile "$AUTHFILE"
-            podman pull --authfile "$AUTHFILE" "$DEPLOY_IMAGE"
-            podman logout --authfile "$AUTHFILE" ghcr.io || true
+          token() {
+            curl -fsS --retry 3 -G --data-urlencode "audience=$1" \
+              -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -er .value
+          }
 
-            PREVIOUS="$(podman inspect --format '{{.ImageName}}' "$NAME" 2>/dev/null || true)"
+          call() {
+            curl -sS --max-time 25 -X "$1" --json "$2" -H "Authorization: Bearer $3" "${@:4}" "$SIDS_URL/deployments"
+          }
 
-            start() {
-              podman stop "$NAME" 2>/dev/null || true
-              podman rm "$NAME" 2>/dev/null || true
-              podman run -d \
-                --name "$NAME" \
-                --network host \
-                --env-file ~/$NAME-production.conf \
-                --restart always \
-                --memory 384m \
-                --cpus 1 \
-                --read-only \
-                --tmpfs /tmp:rw,size=64m \
-                --cap-drop ALL \
-                --security-opt no-new-privileges \
-                "$1"
-            }
+          START="$(token "sids/$SERVICE@$DIGEST")"
+          BODY="$(jq -nc --arg s "$SERVICE" --arg d "$DIGEST" --arg v "$VERSION" '{service: $s, digest: $d, version: $v}')"
+          ANSWER="$(call POST "$BODY" "$START" -H "X-Registry-Token: $REGISTRY_TOKEN")"
+          ID="$(jq -r '.id // empty' <<< "$ANSWER")"
+          if [ -z "$ID" ]; then
+            echo "::error::Not started: $(jq -r '.error // "no answer"' <<< "$ANSWER")"
+            exit 1
+          fi
 
-            start "$DEPLOY_IMAGE"
-            sleep 10
-            if [ "$(podman inspect --format '{{.State.Running}}' "$NAME")" != "true" ]; then
-              echo "::error::$NAME failed to start"
-              podman logs --tail 50 "$NAME" || true
-              if [ -n "$PREVIOUS" ]; then
-                echo "Rolling back to $PREVIOUS"
-                start "$PREVIOUS"
-              fi
-              exit 1
+          QUERY="$(jq -nc --arg s "$SERVICE" --arg i "$ID" '{service: $s, id: $i}')"
+          LAST=""
+          for _ in $(seq 300); do
+            sleep 3
+            ANSWER="$(call QUERY "$QUERY" "$(token "sids/$SERVICE")" || echo '{}')"
+            STATUS="$(jq -r '.status // empty' <<< "$ANSWER" 2>/dev/null || true)"
+            if [ -n "$STATUS" ] && [ "$STATUS" != "$LAST" ]; then
+              echo "$STATUS"
+              LAST="$STATUS"
             fi
-
-            podman image prune -f
+            case "$STATUS" in
+              done) exit 0 ;;
+              failed | rolled_back)
+                echo "::error::$(jq -r '.error' <<< "$ANSWER")"
+                jq -r '.logs // empty' <<< "$ANSWER"
+                exit 1
+                ;;
+            esac
+          done
+          echo "::error::No result after 15 minutes"
+          exit 1

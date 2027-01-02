@@ -10,7 +10,7 @@ import (
 	"tools/controller/folio"
 	"uuid"
 
-	"github.com/Aditya-0011/common/contracts/go/tools"
+	"github.com/Aditya-0011/infra-common/contracts/go/tools"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"

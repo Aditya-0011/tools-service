@@ -6,7 +6,7 @@ import (
 	"time"
 	"tools/internal/faults"
 
-	"github.com/Aditya-0011/common/contracts/go/tools"
+	"github.com/Aditya-0011/infra-common/contracts/go/tools"
 )
 
 func (fs *folioServer) LockNote(ctx context.Context, req *tools.LockNoteRequest) (*tools.LockNoteResponse, error) {

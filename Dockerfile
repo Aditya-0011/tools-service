@@ -7,10 +7,7 @@ WORKDIR /app
 ENV GOPRIVATE="github.com/Aditya-0011/*"
 
 COPY go.mod go.sum ./
-RUN --mount=type=secret,id=GITHUB_TOKEN \
-    git config --global url."https://$(cat /run/secrets/GITHUB_TOKEN):x-oauth-basic@github.com/Aditya-0011".insteadOf "https://github.com/Aditya-0011" && \
-    go mod download && \
-    git config --global --remove-section url."https://$(cat /run/secrets/GITHUB_TOKEN):x-oauth-basic@github.com/Aditya-0011"
+RUN go mod download
 
 COPY . .
 
@@ -28,6 +25,9 @@ EXPOSE 7298
 ENV GOMAXPROCS=1 \
     GOMEMLIMIT=300MiB \
     GOGC=100
+
+ARG VERSION=dev
+ENV APP_VERSION=$VERSION
 
 USER 65532:65532
 

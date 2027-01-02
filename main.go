@@ -14,7 +14,7 @@ import (
 	"tools/internal/publish"
 
 	"buf.build/go/protovalidate"
-	"github.com/Aditya-0011/common/contracts/go/grpcx"
+	grpcx "github.com/Aditya-0011/infra-common/grpcx/go"
 )
 
 const (
